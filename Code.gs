@@ -1,7 +1,8 @@
-// Gestion SCI : serveur de la web app familiale (script lié au tableau « Gestion SCI »).
+// Gestion Fam : API de la web app familiale (script lié au tableau « Gestion SCI »).
+// L'interface est un site à part (GitHub Pages) qui envoie ses demandes ici en POST.
 // Règle : l'app n'écrit que dans Tâches, Notes, Journal, Appareils, Profils, le dossier « 00 - Contexte »,
 // et, pour Steve seulement, dans les cases sans formule de la fiche locataire (Référentiel, 5. Dettes colonne E).
-// Toutes les fonctions internes finissent par « _ » : google.script.run ne peut appeler que api() et doGet().
+// Toutes les fonctions internes finissent par « _ » : seules doGet() et doPost() sont des points d'entrée.
 
 const DOSSIER_PHOTOS = '1EW0brRLpssAL9TDRJDNaGxhloFy_HrzY'; // 00 - Contexte
 const STEVE = 'Steve';
@@ -10,25 +11,37 @@ const SCI_NOM = { CLS: 'SCI CLSV', CGF: 'SCI CGF', PERSO: 'Hors SCI' };
 const STATUTS = ['À faire', 'En cours', 'Fait'];
 const MOIS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
 
-function doGet(e) {
-  const t = HtmlService.createTemplateFromFile('Index');
-  t.token = String((e && e.parameter && e.parameter.t) || '').replace(/[^A-Za-z0-9-]/g, '').slice(0, 64);
-  return t.evaluate().setTitle('Gestion SCI')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
-}
+function doGet() { return json_({ app: 'Gestion Fam', ok: true }); } // simple vérification que l'API répond
 
-// Point d'entrée unique de l'interface. Les dates voyagent en texte 'AAAA-MM-JJ' (JSON), jamais en objet Date.
-function api(f, argsJson) {
-  const API = { init: init_, demanderAcces: demanderAcces_, taches: taches_, leMois: leMois_, conseils: conseils_,
+// Point d'entrée de l'interface : POST {f, args} en text/plain (évite le contrôle CORS préalable).
+// Réponse toujours en JSON : {ok: résultat} ou {err: message}. Les dates voyagent en texte 'AAAA-MM-JJ'.
+function doPost(e) {
+  try {
+    MEMO_ = {};
+    const q = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const r = { ok: api_(String(q.f || ''), Array.isArray(q.args) ? q.args : []) };
+    // Après une écriture, renvoyer tout l'état à jour dans la même réponse : un seul aller-retour.
+    if (Array.isArray(q.tout)) { MEMO_ = {}; try { r.tout = tout_(q.tout[0], q.tout[1]); } catch (err) { /* l'écriture a réussi, le site rechargera */ } }
+    return json_(r);
+  } catch (err) {
+    return json_({ err: String((err && err.message) || err) });
+  }
+}
+function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function api_(f, args) {
+  const API = { tout: tout_, init: init_, demanderAcces: demanderAcces_, taches: taches_, leMois: leMois_, conseils: conseils_,
     echeances: echeances_, locataires: locataires_, setTache: setTache_, creer: creer_, photo: photo_, addNote: addNote_,
     marquer: marquer_, admin: admin_, globale: globale_, droit: droit_, statutAppareil: statutAppareil_, annuler: annuler_,
     setFiche: setFiche_ };
   if (!Object.prototype.hasOwnProperty.call(API, f)) throw new Error('Action inconnue.');
-  const r = API[f].apply(null, JSON.parse(argsJson || '[]'));
-  return JSON.stringify(r === undefined ? null : r);
+  const r = API[f].apply(null, args);
+  return r === undefined ? null : r;
 }
 
 // ---------- Outils ----------
+// Mémo d'une requête : chaque onglet n'est lu qu'une fois par appel, vidé après chaque écriture.
+let MEMO_ = {};
+function memo_(k, fn) { return Object.prototype.hasOwnProperty.call(MEMO_, k) ? MEMO_[k] : (MEMO_[k] = fn()); }
 function ss_() { return SpreadsheetApp.getActive(); }
 function sh_(n) { const s = ss_().getSheetByName(n); if (!s) throw new Error('Onglet introuvable : ' + n); return s; }
 function tz_() { return ss_().getSpreadsheetTimeZone(); }
@@ -52,10 +65,11 @@ function moisCourant_() { return aujourdhui_().slice(0, 7); }
 function addMois_(mk, k) { const y = +mk.slice(0, 4), m = +mk.slice(5, 7) - 1 + k, d = y * 12 + m; return Math.floor(d / 12) + '-' + String(d % 12 + 1).padStart(2, '0'); }
 function moisFr_(mk) { return MOIS_FR[+mk.slice(5, 7) - 1] + ' ' + mk.slice(0, 4); }
 function enTexte_(v) { return v instanceof Date ? ymd_(v) : String(v == null ? '' : v); }
-function verrou_(fn) { const l = LockService.getScriptLock(); l.waitLock(20000); try { return fn(); } finally { l.releaseLock(); } }
+function verrou_(fn) { const l = LockService.getScriptLock(); l.waitLock(20000); MEMO_ = {}; try { return fn(); } finally { MEMO_ = {}; l.releaseLock(); } }
 
 // ---------- Accès et droits ----------
-function profils_() {
+function profils_() { return memo_('profils_', profils_brut); }
+function profils_brut() {
   const s = sh_('Profils'), v = s.getRange(1, 1, Math.max(s.getLastRow(), 1), 2 + DROITS.length).getValues();
   const head = v[0].map(x => String(x).trim()), noms = [], droits = {}, rows = {};
   DROITS.forEach(k => droits[k] = []);
@@ -68,7 +82,7 @@ function profils_() {
 }
 function appareil_(t) {
   if (!t) return null;
-  const v = lire_('Appareils', 2, 5);
+  const v = memo_('appareils', () => lire_('Appareils', 2, 5));
   for (let i = 0; i < v.length; i++) if (String(v[i][0]) === t) return { row: i + 2, prenom: String(v[i][1]).trim(), statut: String(v[i][2]).trim() };
   return null;
 }
@@ -87,14 +101,16 @@ function auth_(t, as, steveSeul) {
 function journal_(qui, action, onglet, ligne, colonne, avant, apres) {
   sh_('Journal').appendRow([new Date(), qui, action, onglet, txt_(ligne), txt_(colonne), txt_(avant), txt_(apres), '']);
 }
-function journalLu_() {
+function journalLu_() { return memo_('journalLu_', journalLu_brut); }
+function journalLu_brut() {
   return lire_('Journal', 2, 9).map((r, i) => ({ row: i + 2, d: r[0], le: r[0] instanceof Date ? Utilities.formatDate(r[0], tz_(), 'dd/MM HH:mm') : String(r[0]),
     jour: ymd_(r[0]), qui: String(r[1]), action: String(r[2]), onglet: String(r[3]), ligne: String(r[4]), colonne: String(r[5]),
     avant: String(r[6]), apres: String(r[7]), annule: r[8] !== '' })).filter(j => j.action);
 }
 
 // ---------- Lecture du tableau ----------
-function locs_() {
+function locs_() { return memo_('locs_', locs_brut); }
+function locs_brut() {
   return sh_('Référentiel').getRange(11, 1, 30, 22).getValues().map((r, i) => {
     const sortie = r[19];
     return { row: i + 11, id: String(r[0]).trim(), sci: String(r[1]).trim(), bien: String(r[2]), nom: String(r[4]),
@@ -103,11 +119,13 @@ function locs_() {
       statut: sortie === '' ? 'actif' : String(sortie).trim() === 'Ancien bail' ? 'recouvrement' : 'historique' };
   }).filter(l => /^L\d+$/.test(l.id));
 }
-function banque_() {
+function banque_() { return memo_('banque_', banque_brut); }
+function banque_brut() {
   return lire_('Banque', 5, 7).map(r => { const d = asDate_(r[0]); return d ? { jour: ymd_(d), m: ymd_(r[6] instanceof Date ? r[6] : d).slice(0, 7),
     montant: num_(r[2]), sci: String(r[3]).trim(), id: String(r[4]).trim() } : null; }).filter(Boolean);
 }
-function dettes_() {
+function dettes_() { return memo_('dettes_', dettes_brut); }
+function dettes_brut() {
   const o = {};
   sh_('5. Dettes').getRange(7, 1, 30, 10).getValues().forEach((r, i) => {
     const id = String(r[0]).trim();
@@ -115,28 +133,33 @@ function dettes_() {
   });
   return o;
 }
-function suivi_() {
+function suivi_() { return memo_('suivi_', suivi_brut); }
+function suivi_brut() {
   const s = sh_('2. Suivi du mois'), k1 = s.getRange(1, 11).getValue(), rows = {};
   s.getRange(11, 1, 30, 10).getValues().forEach(r => { const id = String(r[9]).trim(); if (id) rows[id] = { du: num_(r[3]), recu: num_(r[4]), action: String(r[7]) }; });
   return { mk: ymd_(k1).slice(0, 7), rows };
 }
-function revisions_() {
+function revisions_() { return memo_('revisions_', revisions_brut); }
+function revisions_brut() {
   const o = {};
   sh_('Révisions IRL').getRange(5, 1, 36, 10).getValues().forEach(r => { const id = String(r[0]).trim(); if (id) o[id] = { date: ymd_(r[2]), statut: String(r[9]) }; });
   return o;
 }
-function notes_() {
+function notes_() { return memo_('notes_', notes_brut); }
+function notes_brut() {
   const o = {};
   lire_('Notes', 2, 4).forEach(r => { const s = String(r[2]); if (!s || !String(r[3])) return;
     (o[s] = o[s] || []).unshift({ le: ymd_(r[0]), qui: String(r[1]), texte: String(r[3]) }); });
   return o;
 }
-function tachesLues_() {
+function tachesLues_() { return memo_('tachesLues_', tachesLues_brut); }
+function tachesLues_brut() {
   return lire_('Tâches', 2, 11).map((r, i) => ({ row: i + 2, id: String(r[0]).trim(), dossier: String(r[1]), tache: String(r[2]), resp: String(r[3]).trim(),
     ech: ymd_(r[4]), statut: STATUTS.indexOf(String(r[5]).trim()) >= 0 ? String(r[5]).trim() : 'À faire', loc: String(r[6]), rem: String(r[7]), faite: ymd_(r[10]) }))
     .filter(t => t.id);
 }
-function modeles_() {
+function modeles_() { return memo_('modeles_', modeles_brut); }
+function modeles_brut() {
   const o = {};
   lire_('Modèles de tâches', 2, 5).forEach(r => { const m = String(r[0]).trim(); if (!m || !String(r[2]).trim()) return;
     (o[m] = o[m] || []).push({ n: num_(r[1]), etape: String(r[2]).trim(), resp: String(r[3]).trim(), rem: String(r[4]).trim() }); });
@@ -185,8 +208,23 @@ function demanderAcces_(nom) {
     const token = Utilities.getUuid();
     sh_('Appareils').appendRow([token, nom, 'En attente', new Date(), '']);
     journal_(nom, 'Demande d’accès', 'Appareils', nom, 'Statut', '', 'En attente');
-    return ScriptApp.getService().getUrl() + '?t=' + token;
+    return token; // le site en fait le lien personnel : adresse du site + ?t=jeton
   });
+}
+
+// Tout ce dont l'app a besoin, en un seul appel (lancement, puis après chaque écriture).
+function tout_(t, as) {
+  const i = init_(t);
+  if (i.state !== 'ok') return i;
+  const A = auth_(t, as), dossiers = A.peut('dossiers') || A.steve, pilote = A.isSteve && A.steve;
+  return Object.assign(i, { as: A.profil === A.moi ? null : A.profil,
+    taches: taches_(t, as),
+    mois: A.peut('mois') || A.steve ? leMois_(t, as) : null,
+    conseils: A.peut('conseils', A.moi) ? conseils_(t) : null,
+    locataires: dossiers ? locataires_(t, as) : null,
+    echeances: dossiers ? echeances_(t, as) : null,
+    globale: pilote ? globale_(t) : null,
+    admin: pilote ? admin_(t) : null });
 }
 
 // ---------- Tâches et dossiers ----------
@@ -438,6 +476,7 @@ function droit_(t, cle, p, oui) {
       sh_('Profils').getRange(P.rows[p], col).setValue(oui ? 'oui' : '');
       journal_(A.qui, 'Droit ' + (oui ? 'donné' : 'retiré'), 'Profils', p, cle, avant, oui ? 'oui' : '');
     }
+    MEMO_ = {};
     return profils_().droits;
   });
 }
