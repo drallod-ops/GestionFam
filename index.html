@@ -96,6 +96,7 @@ details.loc>summary::-webkit-details-marker{display:none}
 .fiche{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;padding:0 14px 14px;font-size:15px}
 .loc .notes{margin:0 14px;padding-bottom:10px}
 .frise{display:flex;gap:3px;padding:0 14px 12px}
+.dec{margin:0 14px 12px}.dec table{border-collapse:collapse;font-size:13px;width:100%;min-width:480px}.dec th,.dec td{padding:4px 6px;border-bottom:1px solid var(--trait);text-align:right;white-space:nowrap}.dec th:nth-child(2),.dec td:nth-child(2){text-align:left;white-space:normal}.dec tfoot td{font-weight:650}
 .frise span{flex:1;text-align:center;font-size:11px;color:var(--doux)}
 .frise i{display:block;height:18px;border-radius:5px;margin-bottom:3px}
 .frise .vert i{background:var(--paye)} .frise .orange i{background:var(--partiel)} .frise .rouge i{background:var(--impaye)} .frise .gris i{background:var(--avenir)}
@@ -225,11 +226,30 @@ const auRepos = () => Date.now() - dernierToucher > 3000 && !(document.activeEle
 async function run(f, ...a){
   const k = LECTURES[f], c = S.cache;
   if (k && c && (c.as || null) === (S.as || null) && c[k] != null && !(f === 'leMois' && a[2] && a[2] !== c.mois.mk)) return c[k];
-  const ecrit = !k && !['tout', 'init', 'demanderAcces'].includes(f);
-  const r = await appel({ f, args: a, tout: ecrit ? [TOKEN, S.as || null] : undefined });
-  if (r.tout) garder(r.tout);
+  const ecrit = !k && !['tout', 'init', 'demanderAcces', 'decompte'].includes(f);
+  const r = await appel({ f, args: a, tout: ecrit ? [TOKEN, S.as || null, PARTS[f]] : undefined });
+  S.neuf = r.tout ? garder(r.tout.partiel ? Object.assign({}, S.cache, r.tout, { partiel: undefined }) : r.tout) : false;
   return r.ok;
 }
+// Après une écriture, le serveur ne renvoie que ce qui a pu changer (bien plus rapide) ; le reste est gardé.
+const PARTS = { setTache: ['taches'], creer: ['taches'], addNote: ['taches'], photo: ['taches'], marquer: ['mois', 'taches'] };
+// Le changement s'affiche tout de suite, le serveur suit. Un 2e appui pendant l'envoi est ignoré ;
+// en cas d'erreur, l'écran revient comme avant (le message d'erreur s'affiche).
+const enVol = new Set();
+async function ecrire(f, args, local){
+  const k = f + JSON.stringify(args);
+  if (enVol.has(k)) return;
+  enVol.add(k);
+  const avant = S.cache ? JSON.stringify(S.cache) : null;
+  try {
+    if (local && S.cache) { local(S.cache); afficher(); }
+    const r = await run(f, ...args);
+    if (S.neuf) afficher();
+    return r;
+  } catch (e) { if (avant) { S.cache = JSON.parse(avant); afficher(); } throw e; }
+  finally { enVol.delete(k); }
+}
+const tacheC = (c, id) => ((c.taches || {}).taches || []).find(t => t.id === id);
 // Rafraîchit en arrière-plan (onglet ouvert depuis plus d'une minute, retour dans l'app) sans gêner la saisie.
 let enCours = null;
 function rafraichir(force){
@@ -316,13 +336,13 @@ async function demander(){
 // ---------- Navigation ----------
 function menu(){
   const tabs = [['mes','🏠','Accueil']].concat(peut('mois') ? [['mois','💶','Le mois']] : [], peut('dossiers') ? [['taches','🗂️','Dossiers']] : [])
-    .concat(S.isSteve && !S.as ? [['steve','🧭','Pilotage']] : []);
+    .concat(peut('controle') ? [['controle','✅','Contrôle']] : [], S.isSteve && !S.as ? [['steve','🧭','Pilotage']] : []);
   if (!tabs.find(t => t[0] === S.onglet) && S.onglet !== 'conseils') S.onglet = 'mes';
   if (S.onglet === 'conseils' && !peut('conseils')) S.onglet = 'mes';
   $('nav').hidden = !tabs.length;
   $('nav').innerHTML = tabs.map(t => `<button class="${t[0]===S.onglet?'on':''}" onclick="S.onglet='${t[0]}';menu();afficher(1);rafraichir()"><span>${t[1]}</span>${t[2]}</button>`).join('');
 }
-function afficher(haut){ if (haut) window.scrollTo(0,0); ({mes:vueMes, mois:vueMois, taches:vueDossiers, steve:vueSteve, conseils:vueConseils})[S.onglet](); }
+function afficher(haut){ if (haut) window.scrollTo(0,0); ({mes:vueMes, mois:vueMois, taches:vueDossiers, controle:vueControle, steve:vueSteve, conseils:vueConseils})[S.onglet](); }
 
 // ---------- Étapes : la suivante apparaît quand la précédente est faite ----------
 const num = t => { const m = /^(\d+)\.\s/.exec(t.tache); return m ? +m[1] : null; };
@@ -337,6 +357,7 @@ const tri = l => l.sort((a,b) => (a.ech || '9') < (b.ech || '9') ? -1 : 1);
 
 function actions(t, D){
   const p = D.profil;
+  if (/^tmp/.test(t.id)) return '<span class="s">Enregistrement…</span>';
   if (!t.resp) return peut('simple', p) ? '' : `<button onclick="maj('${t.id}','Responsable',${js(p)})">Je m’en occupe</button>`;
   if (t.resp !== p && t.resp !== 'Tous' && !D.isSteve) return '';
   if (t.statut === 'Fait') return `<button class="lien" onclick="maj('${t.id}','Statut','À faire')">Rouvrir</button>`;
@@ -346,13 +367,14 @@ function actions(t, D){
       <input type="file" accept="image/*" capture="environment" onchange="envoiPhoto(this,'${t.id}')" aria-label="Prendre la photo"></label>`
       + (n ? `<button class="${peut('simple', p) ? 'gros' : ''}" onclick="fait(this,'${t.id}')">C’est tout, ${n} photo${n > 1 ? 's' : ''} envoyée${n > 1 ? 's' : ''}</button>` : '');
   }
+  if (t.par === 'Auto' && /^\d+\.\s*Contrôler/.test(t.tache) && peut('controle', p)) return `<button class="leger" onclick="S.onglet='controle';menu();afficher(1)">Voir le contrôle</button><button onclick="fait(this,'${t.id}')">C’est fait</button>`;
   if (/contrôle des envois/i.test(t.tache)) return `<button class="leger" onclick="S.onglet='mois';menu();afficher(1)">Voir les envois</button><button onclick="fait(this,'${t.id}')">C’est fait</button>`;
   if (peut('simple', p)) return `<button class="gros" onclick="fait(this,'${t.id}')">C’est fait</button>`;
   return (t.statut === 'À faire' ? `<button class="leger" onclick="maj('${t.id}','Statut','En cours')">Je commence</button>` : '')
     + `<button onclick="fait(this,'${t.id}')">C’est fait</button>`;
 }
 function reglage(t, D){
-  if (!D.isSteve || t.statut === 'Fait') return '';
+  if (!D.isSteve || t.statut === 'Fait' || /^tmp/.test(t.id)) return '';
   return `<details><summary>Modifier</summary><div class="row">
     <select style="width:auto" onchange="maj('${t.id}','Responsable',this.value)"><option value="">Sans responsable</option>${D.profils.concat('Claude', 'Tous').map(x=>`<option ${x===t.resp?'selected':''}>${esc(x)}</option>`).join('')}</select>
     <input type="date" style="width:auto" value="${esc(t.ech)}" onchange="maj('${t.id}','Échéance',this.value)"></div></details>`;
@@ -403,8 +425,11 @@ function blocNotes(sujet, notes){
          <div class="row"><button onclick="note(${js(sujet)})">Ajouter la note</button></div>` : ''}</div>`;
 }
 async function note(sujet){
-  const v = document.getElementById('n-' + encodeURIComponent(sujet)).value;
-  await run('addNote', TOKEN, S.as, sujet, v); toast('Note ajoutée, merci !'); afficher();
+  const v = document.getElementById('n-' + encodeURIComponent(sujet)).value.trim();
+  if (!v) return toast('Écris ta note.');
+  toast('Note ajoutée, merci !');
+  await ecrire('addNote', [TOKEN, S.as, sujet, v], c => [c.taches, c.locataires, c.mois].forEach(x => {
+    if (x && x.notes) (x.notes[sujet] = x.notes[sujet] || []).unshift({ le: auj(), qui: profil(), texte: v }); }));
 }
 const DPE = { A:'#009A44', B:'#53AF31', C:'#9DBE00', D:'#E5B800', E:'#F0A000', F:'#EB6209', G:'#E2001A' };
 const seg = () => `<div class="seg" role="tablist">${[['dos','Dossiers'],['loc','Locataires'],['ech','Échéances']].map(([k, t]) => `<button class="${(S.sous||'dos')===k?'on':''}" onclick="S.sous='${k}';afficher(1)">${t}</button>`).join('')}</div>`;
@@ -450,7 +475,8 @@ async function vueLocataires(){
       <dt>Gestion</dt><dd>${tiret(l.gestion)}</dd>
       <dt>Téléphone</dt><dd>${l.tel ? `<a href="tel:${esc(l.tel.replace(/\s/g,''))}">${esc(l.tel)}</a>` : tiret('')}</dd>
       <dt>Mail</dt><dd style="word-break:break-all">${l.mail ? `<a href="mailto:${esc(l.mail)}">${esc(l.mail)}</a>` : tiret('')}</dd>
-    </dl>${edition(l)}${blocNotes(l.id, L.notes)}</details>`;
+    </dl><div class="row" style="margin:0 14px 10px"><button class="leger" onclick="decompte(this,${js(l.id)})">📄 Décompte</button></div><div class="dec"></div>
+    ${edition(l)}${blocNotes(l.id, L.notes)}</details>`;
   $('vue').innerHTML = seg()
     + `<div class="cherche"><input type="search" id="q" placeholder="Chercher un nom, une adresse, un DPE…" oninput="filtrer()" autocomplete="off">
        <div class="puces">${[['','Tous'],['CLS','SCI CLSV'],['CGF','SCI CGF'],['PERSO','Hors SCI']].map(c => `<button class="${filtre===c[0]?'':'leger'}" onclick="S.sci='${c[0]}';filtrer(1)">${c[1]}</button>`).join('')}</div></div>`
@@ -461,6 +487,21 @@ async function vueLocataires(){
     + (L.locs.some(x => x.statut === 'recouvrement') ? `<div class="grpl" data-sci="*"><div class="titre-sci">Recouvrements (anciens baux)</div>${L.locs.filter(x => x.statut === 'recouvrement').map(ligne).join('')}</div>` : '')
     + `<p class="vide" id="rien" hidden>Aucun locataire ne correspond.</p>`;
   filtrer();
+}
+// Décompte : affiché sur place, sous le bouton (pas de rechargement de l'écran)
+async function decompte(btn, id){
+  const z = btn.closest('details').querySelector('.dec');
+  z.innerHTML = '<p class="s">Calcul du décompte…</p>';
+  try { z.innerHTML = tableDecompte(await run('decompte', TOKEN, S.as, id)); } catch (e) { z.innerHTML = ''; }
+}
+function tableDecompte(r){
+  if (r.agence) return `<p class="s">Géré par ${esc(r.agence)} : la banque ne montre que les versements de l’agence, le décompte est chez elle.</p>`;
+  const fin = r.solde > 0.005 ? 'Le locataire doit ' + eur(r.solde) : r.solde < -0.005 ? 'Trop-perçu : ' + eur(-r.solde) : 'Compte à jour';
+  return `<p class="s">Du ${date(r.debut)} au ${date(r.fin)}. ${r.depart == null ? '<b>Solde de départ manquant</b> : la dette d’avant n’est pas connue (5. Dettes), le calcul part de 0.' : 'Solde de départ : ' + eur(r.depart) + '.'}</p>
+    <div style="overflow-x:auto"><table><thead><tr><th>Date</th><th>Libellé</th><th>Débit</th><th>Crédit</th><th>Solde</th></tr></thead><tbody>
+    ${r.lignes.map(x => `<tr><td>${date(x.d)}</td><td>${esc(x.lib)}</td><td>${x.debit ? eur(x.debit) : ''}</td><td>${x.credit ? eur(x.credit) : ''}</td><td>${eur(x.solde)}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td></td><td>Total</td><td>${eur(r.debit)}</td><td>${eur(r.credit)}</td><td>${eur(r.solde)}</td></tr></tfoot></table></div>
+    <p class="s"><b>${fin}.</b> Pour l’envoyer, demander à Claude de générer le document.</p>`;
 }
 // Filtre sur place : le clavier reste ouvert, rien ne recharge
 function filtrer(puce){
@@ -507,9 +548,15 @@ async function vueDossiers(){
       <div class="row"><button onclick="creer()">Créer</button></div></details>`;
 }
 async function creer(){
-  const n = await run('creer', TOKEN, S.as, { modele: $('n_mod').value, dossier: $('n_dos').value.trim(), loc: $('n_loc').value,
-    tache: $('n_tac').value.trim(), resp: $('n_resp').value, ech: $('n_ech').value });
-  toast(n > 1 ? 'Dossier créé avec ' + n + ' étapes' : 'Tâche créée'); afficher();
+  const n = { modele: $('n_mod').value, dossier: $('n_dos').value.trim(), loc: $('n_loc').value,
+    tache: $('n_tac').value.trim(), resp: $('n_resp').value, ech: $('n_ech').value };
+  if (!n.dossier) return toast('Indique le nom du dossier.');
+  if (!n.modele && !n.tache) return toast('Écris la tâche.');
+  const etapes = n.modele ? ((S.cache.taches.modeles || {})[n.modele] || []).map(e => ({ tache: e.n + '. ' + e.etape, resp: e.resp, rem: e.rem }))
+    : [{ tache: n.tache, resp: n.resp, rem: '' }];
+  toast(etapes.length > 1 ? 'Dossier créé avec ' + etapes.length + ' étapes' : 'Tâche créée');
+  await ecrire('creer', [TOKEN, S.as, n], c => etapes.forEach((e, i) => c.taches.taches.push({ id: 'tmp' + i, dossier: n.dossier, tache: e.tache,
+    resp: e.resp, ech: n.ech, statut: 'À faire', loc: n.loc, rem: e.rem, faite: '', par: profil() })));
 }
 // Photo réduite sur le téléphone puis envoyée dans le Drive
 async function envoiPhoto(input, id){
@@ -522,27 +569,51 @@ async function envoiPhoto(input, id){
   S.photos[id] = (S.photos[id] || 0) + 1; toast('Photo envoyée, merci !'); afficher();
 }
 async function fiche(id, k, v){ await run('setFiche', TOKEN, id, k, v); toast('Enregistré'); }
-async function maj(id, champ, val){ await run('setTache', TOKEN, S.as, id, champ, val); afficher(); }
+const CLE_T = { 'Responsable': 'resp', 'Échéance': 'ech', 'Statut': 'statut', 'Remarques': 'rem' };
+function majC(c, id, champ, val){ const t = tacheC(c, id); if (!t) return; t[CLE_T[champ]] = val; if (champ === 'Statut') t.faite = val === 'Fait' ? auj() : ''; }
+async function maj(id, champ, val){ await ecrire('setTache', [TOKEN, S.as, id, champ, val], c => majC(c, id, champ, val)); }
 async function fait(btn, id){
-  const c = btn.closest('.c'); if (c && S.onglet === 'mes') c.classList.add('fini');
-  await run('setTache', TOKEN, S.as, id, 'Statut', 'Fait');
+  const c = btn.closest('.c');
+  if (c && c.classList.contains('fini')) return; // déjà parti
+  if (c && S.onglet === 'mes') c.classList.add('fini');
   toast(['Bravo, c’est fait !','Merci ' + profil() + ' !','Une de moins 👏'][Math.floor(Math.random()*3)]);
-  setTimeout(afficher, 350);
+  await new Promise(ok => setTimeout(ok, S.onglet === 'mes' ? 350 : 0)); // le temps de l'animation
+  await ecrire('setTache', [TOKEN, S.as, id, 'Statut', 'Fait'], c => majC(c, id, 'Statut', 'Fait'));
+}
+
+// ---------- Contrôle (Camille) : les tâches qui reviennent, étape par étape ----------
+async function vueControle(){
+  const D = await run('taches', TOKEN, S.as); S.D = D;
+  $('haut').innerHTML = `<h1>Contrôle</h1><div class="s">Les tâches qui reviennent, étape par étape</div>`;
+  const G = {}, prem = l => l.map(t => t.ech || '9').sort()[0];
+  D.taches.filter(t => t.par === 'Auto').forEach(t => (G[t.dossier] = G[t.dossier] || []).push(t));
+  const mois = Object.keys(G).filter(d => /^Le mois — /.test(d)).sort((a, b) => (G[a][0].ech || '') < (G[b][0].ech || '') ? 1 : -1)[0];
+  const liste = Object.entries(G).filter(([d, l]) => d === mois || l.some(t => t.statut !== 'Fait'))
+    .sort((a, b) => prem(a[1]) < prem(b[1]) ? -1 : 1);
+  $('vue').innerHTML = liste.map(([d, l]) => `<div class="c"><div class="t">${esc(d)}</div><ul class="etapes">${l.sort((a, b) => (num(a) || 0) - (num(b) || 0)).map(t => {
+      const e = etat(t, D), retard = e === 'actuelle' && t.ech && t.ech < auj();
+      const msg = 'Bonjour ' + t.resp + ', petit rappel 🙂 « ' + nom(t) + ' » (' + t.dossier + ') était prévu pour le ' + date(t.ech) + '. Merci !';
+      return `<li class="${e}"><span class="rond">${e === 'fait' ? '✓' : ''}</span><div style="flex:1"><div class="nom">${esc(nom(t))}</div>
+        <div class="s">${esc(t.resp || 'Sans responsable')}${e === 'fait' ? (t.faite ? ', fait le ' + date(t.faite) : '') : `, <span class="${retard ? 'retard' : ''}">${retard ? 'en retard, prévu le ' : 'pour le '}${date(t.ech)}</span>`}</div>
+        ${retard && t.resp ? `<div class="row"><a href="https://wa.me/?text=${encodeURIComponent(msg)}" target="_blank" rel="noopener"><button class="leger" tabindex="-1">📲 Relancer ${esc(t.resp)} sur WhatsApp</button></a></div>` : ''}</div></li>`; }).join('')}</ul></div>`).join('')
+    || '<p class="vide">Rien pour l’instant. Les tâches se créent toutes seules aux dates de l’onglet « 4. Qui fait quoi ».</p>';
 }
 
 // ---------- Situation du mois ----------
+// Locataire géré par une agence : la règle est côté serveur (agence_ dans Code.gs).
+const agence = l => !!l.agence;
 function situation(M){
   const n = c => M.locs.filter(l => l.couleur === c).length, som = k => M.locs.reduce((a, l) => a + (+l[k] || 0), 0);
   const dette = M.locs.reduce((a, l) => a + (l.dette > 0 ? l.dette : 0), 0);
-  const nonEnv = M.locs.filter(l => !l.envoye).length;
-  return { payes: n('vert'), partiels: n('orange'), impayes: n('rouge'), avenir: n('gris'), du: som('du'), recu: som('recu'), dette, nonEnv,
-    enRetard: M.courant && !M.peutEnvoyer && nonEnv > 0 && new Date().getDate() >= 8 };
+  const aEnvoyer = M.locs.filter(l => !agence(l)).length, nonEnv = M.locs.filter(l => !agence(l) && !l.envoye).length;
+  return { aEnvoyer, payes: n('vert'), partiels: n('orange'), impayes: n('rouge'), avenir: n('gris'), du: som('du'), recu: som('recu'), dette, nonEnv,
+    enRetard: M.courant && !M.peutEnvoyer && nonEnv > 0 && new Date().getDate() >= 9 };
 }
 function alerteEnvois(M, X){
   if (!X.enRetard || !M.controle) return ''; // seulement pour qui contrôle les envois
   const msg = 'Petit rappel 🙂 Il reste ' + X.nonEnv + ' courrier' + (X.nonEnv > 1 ? 's' : '') + ' du mois à envoyer dans l’app Gestion Fam. Merci ' + M.envoyeur + ' !';
   return `<div class="alerte">⚠️ ${X.nonEnv} courrier${X.nonEnv > 1 ? 's' : ''} pas encore envoyé${X.nonEnv > 1 ? 's' : ''} par ${esc(M.envoyeur)}
-    <div class="s">Les envois devaient être faits le 7.</div>
+    <div class="s">Les envois devaient être faits le 8.</div>
     <div class="row"><a href="https:\/\/wa.me/?text=${encodeURIComponent(msg)}" target="_blank" rel="noopener"><button tabindex="-1">Prévenir sur WhatsApp</button></a></div></div>`;
 }
 
@@ -563,27 +634,30 @@ async function vueMois(){
        <div class="barre"><i style="width:${X.du ? Math.round(100 * X.recu / X.du) : 0}%"></i></div>
        <div class="legende" style="margin:12px 0 0">${['vert','orange','rouge','gris'].filter(c => nb(c)).map(c => `<span class="st ${c}">${STATUT[c]} : ${nb(c)}</span>`).join('')}</div>
        ${X.dette > 0.005 ? `<div class="s" style="margin-top:10px">Total dû par les locataires, retards compris : <b>${eur(X.dette)}</b></div>` : ''}
-       <div class="s">Envois : ${M.locs.length - X.nonEnv} sur ${M.locs.length}</div></div>`
+       <div class="s">Envois : ${X.aEnvoyer - X.nonEnv} sur ${X.aEnvoyer}</div></div>`
     + groupes.map(([code, titre]) => {
         const ordre = { rouge:0, orange:1, gris:2, vert:3 };
         const l = M.locs.filter(x => x.sci === code).sort((a, b) => ordre[a.couleur] - ordre[b.couleur]); if (!l.length) return '';
-        const env = l.filter(x => x.envoye).length;
+        const aEnv = l.filter(x => !agence(x)), env = aEnv.filter(x => x.envoye).length;
         const k = 'sci-' + code, c = col => l.filter(x => x.couleur === col).length;
         return `<details class="grp" ${S.ouv[k] ? 'open' : ''} ontoggle="S.ouv[${js(k)}]=this.open"><summary><div class="c">
             <div style="display:flex;justify-content:space-between;gap:10px;align-items:baseline"><b style="font-size:19px;min-width:0">${esc(titre)}</b><span class="fl" style="float:none">›</span></div>
             <div class="row" style="margin-top:8px">${['vert','orange','rouge','gris'].filter(col => c(col)).map(col => `<span class="st ${col}">${STATUT[col]} : ${c(col)}</span>`).join('')}</div>
-            <div class="s" style="margin-top:6px">${env} sur ${l.length} envoyé${env > 1 ? 's' : ''}</div></div></summary>`
+            <div class="s" style="margin-top:6px">${aEnv.length ? env + ' sur ' + aEnv.length + ' envoyé' + (env > 1 ? 's' : '') : 'Tous gérés par une agence'}</div></div></summary>`
           + l.map(x => `<div class="c ${x.couleur}">
             <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div class="t">${esc(x.nom)}</div><span class="st ${x.couleur}">${STATUT[x.couleur]}</span></div>
             <div class="s">${esc(x.bien)}</div>
             <div class="montant">Reçu <b>${eur(x.recu)}</b> sur ${eur(x.du)}${x.dette > 0.005 ? `<br>Reste dû au total : <b>${eur(x.dette)}</b>` : ''}</div>
-            <div class="s">À faire : ${esc(x.action).toLowerCase()}</div>
-            <div class="row">${x.envoye ? `<span class="envoye">✓ Envoyé par ${esc(String(x.envoye.qui).split(' ')[0])} le ${date(x.envoye.le)}</span>`
+            <div class="s">${agence(x) ? `🏢 Géré par ${esc(x.gestion)} : pas de quittance` : 'À faire : ' + esc(x.action).toLowerCase()}</div>
+            <div class="row">${agence(x) ? '' : x.envoye ? `<span class="envoye">✓ Envoyé par ${esc(String(x.envoye.qui).split(' ')[0])} le ${date(x.envoye.le)}</span>`
               : M.passe ? '' : M.peutEnvoyer ? `<button onclick="envoye(${js(x.id)},${js(M.mk)})">Marquer comme envoyé</button>` : `<span class="attente">⏳ Pas encore envoyé par ${esc(M.envoyeur)}</span>`}</div>
             ${blocNotes(x.id, M.notes)}</div>`).join('') + `</details>`;
       }).join('');
 }
-async function envoye(id, mk){ await run('marquer', TOKEN, S.as, id, mk); toast('C’est noté, merci !'); vueMois(); }
+async function envoye(id, mk){
+  toast('C’est noté, merci !');
+  await ecrire('marquer', [TOKEN, S.as, id, mk], c => { if (c.mois && c.mois.mk === mk) (c.mois.locs.find(l => l.id === id) || {}).envoye = { qui: profil(), le: auj() }; });
+}
 
 // ---------- Réglages (Steve) ----------
 async function vueConseils(){
